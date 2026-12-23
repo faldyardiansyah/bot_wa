@@ -37,7 +37,7 @@ async function connectToWhatsApp(isRestart = false) {
         console.log('📱 FITUR PAIRING CODE');
         console.log('=======================================');
         
-        let phoneNumber = '6282316375856';
+        let phoneNumber = '6283895962992';
         console.log(`👉 Mengambil kode pairing untuk nomor: ${phoneNumber}...`);
 
         setTimeout(async () => {
