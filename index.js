@@ -1,91 +1,64 @@
-import makeWASocket, { 
-    useMultiFileAuthState, 
+import makeWASocket, {
+    useMultiFileAuthState,
     DisconnectReason,
-    fetchLatestBaileysVersion
+    fetchLatestBaileysVersion,
+    Browsers
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import readline from 'readline';
 import fs from 'fs';
 import { handleMessages } from './handler.js';
 
-// Fungsi input dari terminal untuk meminta nomor WhatsApp
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-const question = (text) => new Promise((resolve) => rl.question(text, resolve));
+// Nomor yang dipakai BOT (awali 62)
+const NOMOR_BOT = '6283895962992';
 
-async function connectToWhatsApp(isRestart = false) {
+async function connectToWhatsApp() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    const { version } = await fetchLatestBaileysVersion();
 
     const sock = makeWASocket({
         version,
         logger: pino({ level: 'silent' }),
-        printQRInTerminal: false,
         auth: state,
-        // Gunakan identitas resmi Chrome Mac OS yang paling diakui server WhatsApp
-        browser: ['Mac OS', 'Chrome', '124.0.0.0'],
+        browser: Browsers.macOS('Chrome'),
         syncFullHistory: false,
-        markOnlineOnConnect: true,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
-        keepAliveIntervalMs: 30000,
-        generateHighQualityLinkPreview: true
+        keepAliveIntervalMs: 30000
     });
 
-    // JIKA BELUM LOGIN: Minta Pairing Code ke WhatsApp
-    if (!sock.authState.creds.registered) {
-        console.log('\n=======================================');
-        console.log('📱 FITUR PAIRING CODE');
-        console.log('=======================================');
-        
-        let phoneNumber = '6283895962992';
-        console.log(`👉 Mengambil kode pairing untuk nomor: ${phoneNumber}...`);
-
-        setTimeout(async () => {
-            try {
-                let code = await sock.requestPairingCode(phoneNumber);
-                code = code?.match(/.{1,4}/g)?.join('-') || code;
-                console.log('\n---------------------------------------');
-                console.log(`🔑 KODE PAIRING ANDA: \x1b[32m\x1b[1m${code}\x1b[0m`);
-                console.log('---------------------------------------');
-                console.log('Cara Memasukkannya di HP:');
-                console.log('1. Buka WhatsApp di HP');
-                console.log('2. Titik 3 / Pengaturan -> Perangkat Tertaut');
-                console.log('3. Klik "Tautkan Perangkat"');
-                console.log('4. Klik tulisan di bawah: "Tautkan dengan nomor telepon saja"');
-                console.log(`5. Masukkan kode: ${code}\n`);
-            } catch (err) {
-                console.error('Gagal membuat Pairing Code:', err);
-            }
-        }, 3000);
-    }
+    let sudahMinta = false;
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect } = update;
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        // Kode pairing diminta sekali, saat koneksi sudah siap
+        if (qr && !sudahMinta && !sock.authState.creds.registered) {
+            sudahMinta = true;
+            try {
+                const code = await sock.requestPairingCode(NOMOR_BOT);
+                console.log(`\n🔑 KODE PAIRING: ${code.match(/.{1,4}/g).join('-')}`);
+                console.log('WhatsApp > Perangkat Tertaut > Tautkan dengan nomor telepon\n');
+            } catch (err) {
+                console.error('Gagal membuat kode pairing:', err);
+            }
+        }
 
         if (connection === 'open') {
-            console.log('\n=======================================');
-            console.log('✅ Bot WhatsApp Jualan Berhasil Terhubung!');
-            console.log('=======================================\n');
+            console.log('✅ Bot WhatsApp Jualan berhasil terhubung!');
         }
 
         if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+            const status = lastDisconnect?.error?.output?.statusCode;
+            console.log(`⚠️ Koneksi terputus (Status: ${status})`);
 
-            console.log(`⚠️ Koneksi terputus (Status: ${statusCode})`);
-
-            if (isLoggedOut) {
-                console.log('🧹 Sesi tidak valid / Logout (401). Menghapus folder auth_info otomatis...');
-                try {
-                    fs.rmSync('auth_info', { recursive: true, force: true });
-                } catch (e) {}
-                console.log('🔄 Memulai pairing ulang dari awal dalam 3 detik...');
-                setTimeout(() => connectToWhatsApp(false), 3000);
+            if (status === DisconnectReason.loggedOut) {
+                fs.rmSync('auth_info', { recursive: true, force: true });
+                console.log('Sesi logout dan sudah dihapus. Restart bot dari panel untuk minta kode baru.');
             } else {
                 console.log('🔄 Menghubungkan ulang dalam 5 detik...');
-                setTimeout(() => connectToWhatsApp(true), 5000);
+                setTimeout(connectToWhatsApp, 5000);
             }
         }
     });
