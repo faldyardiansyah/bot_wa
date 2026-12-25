@@ -47,6 +47,7 @@ const cariProduk = (db, nama) => {
 };
 
 const tanyaBukti = new Map(); // foto yang belum dipastikan bukti TF
+const daftarTerakhir = new Map(); // nomor di list -> id produk
 const menunggu = new Map(); // pembeli yang lagi ditanya ID tujuan
 const HARGA = String.raw`(?:rp\.?\s*)?\d+(?:[.,]\d+)*\s*(?:k|rb|ribu)?`;
 const tersedia = (p) => p.stok === undefined || p.stok > 0;
@@ -74,6 +75,22 @@ function adminGrup(sock, meta) {
         .filter((a) => !a.ids.some((i) => bot.includes(i) || OWNERS.includes(i)));
 }
 
+const NAMA_TOKO = 'VANSAKA STORE';
+const hias = (isi) => `*${NAMA_TOKO}*\n\n${isi}`;
+
+// Semua teks & caption yang dikirim bot otomatis diberi merek toko
+const bermerek = (sock) => ({
+    get user() { return sock.user; },
+    groupMetadata: (jid) => sock.groupMetadata(jid),
+    groupParticipantsUpdate: (...a) => sock.groupParticipantsUpdate(...a),
+    sendMessage: (jid, isi, opsi) => {
+        const pesan = { ...isi };
+        if (pesan.text) pesan.text = hias(pesan.text);
+        if (pesan.caption) pesan.caption = hias(pesan.caption);
+        return sock.sendMessage(jid, pesan, opsi);
+    }
+});
+
 export async function handleMessages(sock, chatUpdate) {
     if (chatUpdate.type && chatUpdate.type !== 'notify') return;
     for (const msg of chatUpdate.messages || []) {
@@ -83,7 +100,7 @@ export async function handleMessages(sock, chatUpdate) {
         processed.add(msg.key.id);
         setTimeout(() => processed.delete(msg.key.id), 30000);
         try {
-            await proses(sock, msg, chat);
+            await proses(bermerek(sock), msg, chat);
         } catch (e) {
             console.error('Error handler:', e);
         }
@@ -207,10 +224,11 @@ async function proses(sock, msg, chat) {
             if (['BERHASIL', 'BATAL', 'HANGUS', 'DITOLAK'].includes(order.status)) return reply(`Order ini udah *${order.status}*.`);
             if (m[1] === 'tolak' || m[1] === 'batal') batalkan(db, order, 'DITOLAK');
             else order.status = m[1] === 'selesai' || m[1] === 'done' ? 'BERHASIL' : 'DIPROSES';
+            if (order.status === 'BERHASIL') { order.tungguNilai = true; order.selesai = Date.now(); }
             saveDb(db);
             const pesan = {
-                DIPROSES: `Halo kak, pembayaran untuk *${order.item}* (${order.no}) sudah kami terima. Pesanannya sedang diproses ya, mohon ditunggu. Terima kasih 🙏`,
-                BERHASIL: `Halo kak, pesanan *${order.item}* (${order.no}) sudah *selesai dikirim*. Mohon dicek ya kak.\n\nTerima kasih banyak sudah belanja, ditunggu pesanan berikutnya 😊🙏`,
+                DIPROSES: `Pembayarannya udah masuk kak, *${order.item}* lagi diproses ya. Ditunggu sebentar, makasih 🙏`,
+                BERHASIL: `*${order.item}* udah terkirim kak, coba dicek ya. Makasih udah belanja 🙏\n\nBoleh minta nilainya? Balas angka *1* sampai *5*, boleh sekalian komentar.\nContoh: 5 cepet banget`,
                 DITOLAK: `Mohon maaf kak, order *${order.no}* belum bisa kami proses. Silakan hubungi admin ya 🙏`
             }[order.status];
             await sock.sendMessage(order.chat, { text: pesan });
@@ -324,8 +342,28 @@ async function proses(sock, msg, chat) {
     }
 
     // ================= LAYANAN PEMBELI =================
-    const daftar = () => db.products.filter(tersedia).map((p, i) =>
+    const daftar = () => (daftarTerakhir.set(kunci, db.products.filter(tersedia).map((p) => p.id)), db.products.filter(tersedia)).map((p, i) =>
         `${i + 1}. *${p.name}* - ${rupiah(p.price)}${p.stok !== undefined ? ` (stok ${p.stok})` : ''}`).join('\n') || 'Produk lagi kosong.';
+
+    // ---------- Penilaian ----------
+    const belumDinilai = [...db.orders].reverse().find((o) =>
+        milik(o) && o.status === 'BERHASIL' && !o.rating && Date.now() - o.selesai < 86400000);
+    if (belumDinilai) {
+        const nilai = cmd.match(/^(?:nilai|rating|bintang)\s*([1-5])(?:\s+([\s\S]+))?$/i) ||
+            (belumDinilai.tungguNilai && cmd.match(/^([1-5])(?:\s*(?:bintang|⭐))?(?:\s+(\D[\s\S]*))?$/i));
+        if (nilai) {
+            belumDinilai.rating = Number(nilai[1]);
+            belumDinilai.ulasan = nilai[2]?.trim() || '';
+            saveDb(db);
+            await kirimKe(sock, OWNERS, { text: `Penilaian baru ${'⭐'.repeat(belumDinilai.rating)} (${belumDinilai.rating}/5)\n${belumDinilai.no} - ${belumDinilai.item}\nKomentar: ${belumDinilai.ulasan || '-'}` });
+            return reply(belumDinilai.rating >= 4 ? 'Makasih nilainya kak, ditunggu order berikutnya 🙏' : 'Makasih masukannya kak, maaf kalau ada yang kurang. Bakal kami perbaiki 🙏');
+        }
+    }
+    const lewatiNilai = () => {
+        if (!belumDinilai?.tungguNilai) return;
+        belumDinilai.tungguNilai = false;
+        saveDb(db);
+    };
 
     const buatOrder = async (p, tujuan) => {
         menunggu.delete(kunci);
@@ -348,8 +386,18 @@ async function proses(sock, msg, chat) {
         const notif = { text: `🛒 *PESANAN BARU*\nInvoice: ${order.no}\nProduk: ${p.name}\nTotal: ${rupiah(p.price)}\nID (server) & nickname: ${tujuan}\nDari: ${isGroup ? 'grup ' + meta.subject : 'chat pribadi'}\nStatus: menunggu pembayaran` };
         await kirimKe(sock, OWNERS, notif);
         for (const a of admins) await sock.sendMessage(a.jid, notif).catch(console.error);
-        return kirimQris(`🧾 *${order.no}*\nProduk: ${p.name}\nTujuan: ${tujuan}\nTotal: *${rupiah(p.price)}*\n\nScan QRIS ini, bayar sesuai total, lalu kirim *foto bukti transfer* di sini ya (maks. 60 menit).`);
+        return kirimQris(`🧾 *INVOICE ${order.no}*\n\nProduk: ${p.name}\nTujuan: ${tujuan}\nTotal: *${rupiah(p.price)}*\n\nScan QRIS ini, bayar sesuai total, lalu kirim *foto bukti transfer* di sini ya (maks. 60 menit).`);
     };
+
+    // Ketik "2" atau "beli 2" sesuai nomor di list
+    const pilihNomor = c.match(/^(?:(?:mau\s+)?(?:beli|order|pesan)\s+)?(?:no(?:mor)?\s*)?(\d{1,2})$/);
+    if (pilihNomor && daftarTerakhir.has(kunci)) {
+        const p = db.products.find((x) => x.id === daftarTerakhir.get(kunci)[pilihNomor[1] - 1]);
+        if (!p) return reply('Nomor itu nggak ada kak, ketik *list* lagi ya.');
+        if (!tersedia(p)) return reply(`Yah, *${p.name}* udah habis kak 🙏`);
+        menunggu.set(kunci, { id: p.id, waktu: Date.now() });
+        return reply(`Siap kak! *${p.name}* harganya *${rupiah(p.price)}*.\n\nKirim *ID (server) dan nickname* ya, contoh:\n12345678 (2109) Budi`);
+    }
 
     if (kata === 'batal') {
         menunggu.delete(kunci);
@@ -364,7 +412,7 @@ async function proses(sock, msg, chat) {
     if ((m = cmd.match(/^(?:(?:aku|saya)\s+)?(?:mau\s+)?(?:beli|order|pesan)\s+([\s\S]+)$/i))) {
         const [nama, ...data] = m[1].split('|').map((x) => x.trim());
         const p = cariProduk(db, nama);
-        if (!p) return reply(`Mau yang mana kak?\n\n${daftar()}\n\nKetik: *beli nama produk*`);
+        if (!p) return reply(`Mau yang mana kak?\n\n${daftar()}\n\nBalas *nomornya* aja ya.`);
         if (!tersedia(p)) return reply(`Yah, *${p.name}* udah habis kak 🙏`);
         if (data.length) return buatOrder(p, data.join(' / '));
         menunggu.set(kunci, { id: p.id, waktu: Date.now() });
@@ -394,7 +442,8 @@ async function proses(sock, msg, chat) {
     if (/qris|barcode|mau bayar/.test(lower)) return kirimQris('Ini QRIS-nya kak. Kalau udah transfer, kirim foto buktinya ya 🙏');
 
     if (/pricelist|daftar harga|list harga|jual apa/.test(lower) || ['list', 'harga', 'produk'].includes(kata)) {
-        return reply(`*Daftar Harga*\n\n${daftar()}\n\nKetik *beli nama produk* buat pesan.`);
+        lewatiNilai();
+        return reply(`Ini yang ready kak:\n\n${daftar()}\n\nMau yang mana? Balas nomornya aja.`);
     }
 
     if (/\bwdp\b/.test(lower)) {
@@ -405,6 +454,6 @@ async function proses(sock, msg, chat) {
     if (/\border\b|mau pesan|cara beli/.test(lower)) return reply('Gampang kak, ketik *beli nama produk*. Lihat produknya di *list*.');
 
     if (['menu', 'halo', 'p', 'hai', 'min', 'kak'].includes(kata)) {
-        return reply('Halo kak! 😊\n• *list*: daftar harga\n• *beli nama produk*: pesan\n• *status*: cek pesanan\n• *batal*: batalin pesanan');
+        return reply('Halo kak, mau top up apa?\n\nKetik *list* buat lihat harga, atau *status* buat cek pesanan.');
     }
 }
