@@ -46,19 +46,47 @@ const cariProduk = (db, nama) => {
     return db.products.find((p) => p.name.toLowerCase() === q || p.id.toLowerCase() === q);
 };
 
-export async function handleMessages(sock, chatUpdate) {
-    const msg = chatUpdate.messages?.[0];
-    if (!msg?.message || msg.key.fromMe) return;
-    const chat = msg.key.remoteJid;
-    if (chat === 'status@broadcast') return;
-    if (processed.has(msg.key.id)) return;
-    processed.add(msg.key.id);
-    setTimeout(() => processed.delete(msg.key.id), 30000);
+const tanyaBukti = new Map(); // foto yang belum dipastikan bukti TF
+const menunggu = new Map(); // pembeli yang lagi ditanya ID tujuan
+const HARGA = String.raw`(?:rp\.?\s*)?\d+(?:[.,]\d+)*\s*(?:k|rb|ribu)?`;
+const tersedia = (p) => p.stok === undefined || p.stok > 0;
+const bersihkan = (t) => t
+    .replace(/^(?:(?:tolong|bos|min|kak|coba|bisa|eh|bot)\s+)+/i, '')
+    .replace(/(?:\s+(?:dong|ya|yaa|deh|nih|bos|min|kak|aja))+[\s.!?]*$/i, '')
+    .trim();
 
-    try {
-        await proses(sock, msg, chat);
-    } catch (e) {
-        console.error('Error handler:', e);
+// Batalkan order dan kembalikan stoknya
+function batalkan(db, order, status = 'BATAL') {
+    const p = db.products.find((x) => x.id === order.productId);
+    if (p && p.stok !== undefined) p.stok += 1;
+    order.status = status;
+}
+
+const kirimKe = (sock, daftar, isi) => Promise.all(daftar.map((n) =>
+    sock.sendMessage(`${n}@s.whatsapp.net`, isi).catch(console.error)));
+
+// Admin grup, selain bot dan owner
+function adminGrup(sock, meta) {
+    const bot = [sock.user.id, sock.user.lid].filter(Boolean).map(nomor);
+    return meta.participants
+        .filter((p) => p.admin)
+        .map((p) => ({ jid: p.phoneNumber || p.id, ids: [p.id, p.lid, p.phoneNumber].filter(Boolean).map(nomor) }))
+        .filter((a) => !a.ids.some((i) => bot.includes(i) || OWNERS.includes(i)));
+}
+
+export async function handleMessages(sock, chatUpdate) {
+    if (chatUpdate.type && chatUpdate.type !== 'notify') return;
+    for (const msg of chatUpdate.messages || []) {
+        if (!msg.message || msg.key.fromMe) continue;
+        const chat = msg.key.remoteJid;
+        if (chat === 'status@broadcast' || processed.has(msg.key.id)) continue;
+        processed.add(msg.key.id);
+        setTimeout(() => processed.delete(msg.key.id), 30000);
+        try {
+            await proses(sock, msg, chat);
+        } catch (e) {
+            console.error('Error handler:', e);
+        }
     }
 }
 
@@ -98,52 +126,162 @@ async function proses(sock, msg, chat) {
 
     const isAdmin = isOwner || isSenderAdmin;
     const db = getDb();
+    const kunci = `${chat}|${sender}`;
+    const milik = (o) => o.buyer === sender || (o.ids || []).some((i) => ids.includes(i));
     let m;
+
+    // Order yang belum dibayar lebih dari 60 menit hangus
+    const basi = db.orders.filter((o) => o.status === 'MENUNGGU BAYAR' && Date.now() - Date.parse(o.waktu) > 3600000);
+    if (basi.length) {
+        basi.forEach((o) => batalkan(db, o, 'HANGUS'));
+        saveDb(db);
+    }
 
     if (kata === 'cekid') return reply(ids.join(', '));
 
+    const kirimQris = async (caption) => {
+        const image = db.settings.useLocalQris && fs.existsSync(QRIS_FILE)
+            ? fs.readFileSync(QRIS_FILE)
+            : db.settings.qrisUrl ? { url: db.settings.qrisUrl } : null;
+        if (!image) return reply(`${caption}\n\n(QRIS belum dipasang, tunggu admin ya kak)`);
+        await delay(1500);
+        return sock.sendMessage(chat, { image, caption }, { quoted: msg });
+    };
+
     // ---------- Bukti transfer ----------
+    // Foto hanya diteruskan kalau ber-caption bukti/tf, atau pembeli menjawab "ya"
+    let bukti = null;
+    const jawab = bersihkan(kata);
     if (content.imageMessage && !lower.includes('qris')) {
-        const order = [...db.orders].reverse().find((o) => o.buyer === sender && o.chat === chat && o.status === 'MENUNGGU BAYAR');
+        if (!db.orders.some((o) => milik(o) && o.status === 'MENUNGGU BAYAR')) return;
+        if (/\b(bukti|tf|transfer)\b/.test(lower)) bukti = { key: k, message: content };
+        else {
+            tanyaBukti.set(kunci, { key: k, message: content });
+            return reply('Ini foto bukti transfer ya kak? Balas *ya* atau *bukan* 😊');
+        }
+    } else if (tanyaBukti.has(kunci) && /^(ya|iya|iyaa|y|bukan|tidak|nggak|gak)$/.test(jawab)) {
+        if (/^(ya|iya|iyaa|y)$/.test(jawab)) bukti = tanyaBukti.get(kunci);
+        const benar = Boolean(bukti);
+        tanyaBukti.delete(kunci);
+        if (!benar) return reply('Oke kak. Kalau sudah transfer, kirim foto buktinya ya 🙏');
+    }
+    if (bukti) {
+        const order = [...db.orders].reverse().find((o) => milik(o) && o.status === 'MENUNGGU BAYAR');
         if (!order) return;
-        order.status = 'CEK PEMBAYARAN';
-        saveDb(db);
-        for (const o of OWNERS) {
-            await sock.sendMessage(`${o}@s.whatsapp.net`, { forward: msg }).catch(console.error);
-            await sock.sendMessage(`${o}@s.whatsapp.net`, {
-                text: `🔔 Bukti bayar *${order.no}*\n${order.item} - ${rupiah(order.price)}\nTujuan: ${order.tujuan}\n\nCek mutasi dulu, lalu ketik: *proses ${order.no}*`
+        // Admin grup tempat order dibuat ikut dikirimi bukti
+        let admins = [];
+        if (order.chat.endsWith('@g.us')) {
+            admins = adminGrup(sock, await sock.groupMetadata(order.chat));
+        }
+        const foto = await downloadMediaMessage(bukti, 'buffer', {});
+        const baru = getDb();
+        const o = baru.orders.find((x) => x.no === order.no);
+        if (!o || o.status !== 'MENUNGGU BAYAR') return;
+        o.status = 'CEK PEMBAYARAN';
+        o.approvers = admins.flatMap((a) => a.ids);
+        saveDb(baru);
+        const tujuanKirim = new Set(OWNERS.map((n) => `${n}@s.whatsapp.net`));
+        admins.forEach((a) => tujuanKirim.add(a.jid));
+        for (const jid of tujuanKirim) {
+            await sock.sendMessage(jid, {
+                image: foto,
+                caption: `🔔 *BUKTI TRANSFER MASUK*\n\nInvoice: ${o.no}\nProduk: ${o.item}\nTotal: ${rupiah(o.price)}\nTujuan: ${o.tujuan}\nPembeli: ${ids.join(' / ')}\n\nCek mutasi dulu, lalu balas:\n*terima ${o.no}* atau *tolak ${o.no}*\nKalau pesanan sudah dikirim: *done ${o.no}*`
             }).catch(console.error);
         }
-        return reply(`Bukti untuk *${order.no}* udah masuk ya kak, admin cek dulu 🙏`);
+        return reply(`Makasih kak, bukti untuk *${o.no}* udah dikirim ke admin. Tunggu dicek ya 🙏`);
     }
 
     if (!text) return;
+    const cmd = bersihkan(text);
+    const c = cmd.toLowerCase();
 
-    // ================= PERINTAH ADMIN =================
-    if (isAdmin) {
-        if ((m = text.match(/(?:tambah|tambahin|masukin)\s+produk\s+(.+?)\s+harga(?:nya)?\s+(.+?)(?:\s+(?:dong|ya|kak|min|bos))?$/i))) {
-            const name = m[1].trim(), price = parseHarga(m[2]);
-            if (!price) return reply('Harganya belum kebaca bos. Contoh: tambah produk ff 70 diamond harga 10k');
-            if (cariProduk(db, name)) return reply('Produk itu udah ada bos, pakai *ganti harga* aja.');
-            db.products.push({ id: 'p_' + Date.now().toString(36), name, price, desc: 'Proses cepat & terpercaya' });
+    // ---------- Keputusan order (owner / admin) ----------
+    // Bisa juga reply notifikasi bukti lalu ketik "done"
+    const kutipan = ctx?.quotedMessage?.imageMessage?.caption || ctx?.quotedMessage?.conversation || ctx?.quotedMessage?.extendedTextMessage?.text || '';
+    const noKutip = kutipan.match(/\bINV[A-Z0-9]{5,}\b/)?.[0];
+    const perintah = noKutip && /^(terima|proses|selesai|done|tolak)$/.test(c) ? `${c} ${noKutip.toLowerCase()}` : c;
+    if ((m = perintah.match(/^(terima|proses|selesai|done|tolak|batal)\s+(inv\w+)$/))) {
+        const order = db.orders.find((o) => o.no.toLowerCase() === m[2]);
+        if (!order) return reply('Nomor invoice nggak ketemu.');
+        if (isOwner || (order.approvers || []).some((i) => ids.includes(i))) {
+            if (['BERHASIL', 'BATAL', 'HANGUS', 'DITOLAK'].includes(order.status)) return reply(`Order ini udah *${order.status}*.`);
+            if (m[1] === 'tolak' || m[1] === 'batal') batalkan(db, order, 'DITOLAK');
+            else order.status = m[1] === 'selesai' || m[1] === 'done' ? 'BERHASIL' : 'DIPROSES';
             saveDb(db);
-            return reply(`✅ *${name}* ditambah, harga ${rupiah(price)}`);
+            const pesan = {
+                DIPROSES: `Halo kak, pembayaran untuk *${order.item}* (${order.no}) sudah kami terima. Pesanannya sedang diproses ya, mohon ditunggu. Terima kasih 🙏`,
+                BERHASIL: `Halo kak, pesanan *${order.item}* (${order.no}) sudah *selesai dikirim*. Mohon dicek ya kak.\n\nTerima kasih banyak sudah belanja, ditunggu pesanan berikutnya 😊🙏`,
+                DITOLAK: `Mohon maaf kak, order *${order.no}* belum bisa kami proses. Silakan hubungi admin ya 🙏`
+            }[order.status];
+            await sock.sendMessage(order.chat, { text: pesan });
+            if (order.status === 'BERHASIL') {
+                await kirimKe(sock, OWNERS, { text: `✅ *TRANSAKSI BERHASIL*\n${order.no}\n${order.item} - ${rupiah(order.price)}\nTujuan: ${order.tujuan}` });
+            }
+            return reply(order.status === 'DIPROSES' ? `Oke, diproses. Kalau udah terkirim ketik *done ${order.no}*` : 'Siap, status diupdate.');
+        }
+    }
+
+    // ================= PERINTAH ADMIN (bahasa santai) =================
+    if (isAdmin) {
+        // Respon otomatis: "balas ff = isi balasan"
+        if ((m = text.match(/^(?:tambah|balas|set)\s+([\w-]+)\s*[:=]\s*([\s\S]+)/i)) ||
+            (m = text.match(/^(?:tolong\s+)?(?:kalo ada yang|kalo|jika)\s+(?:ngetik|chat|tanya|bilang)\s+(.+?)\s+(?:balesnya|balasnya|jawabnya|jawab aja|balas aja)\s+([\s\S]+)/i))) {
+            db.customCommands[m[1].toLowerCase().replace(/^!|["']/g, '')] = m[2].trim();
+            saveDb(db);
+            return reply('Siap bos, udah aku inget.');
         }
 
-        if ((m = lower.match(/hapus(?:in)?\s+produk\s+(.+?)(?:\s+(?:dong|ya|kak|min|bos))?$/))) {
+        // Tambah: "tambahin wdp 3x harganya 70k stok 5 dong"
+        if ((m = c.match(/^(?:tambah(?:in|kan)?|masukin)\s+(?:produk\s+)?(.+)$/))) {
+            let isi = m[1], stok;
+            const s1 = isi.match(/\b(?:stok|stock)\s*(\d+)\b|\b(\d+)\s*(?:stok|stock)\b/);
+            if (s1) {
+                stok = Number(s1[1] || s1[2]);
+                isi = isi.replace(s1[0], ' ').replace(/\s+/g, ' ').trim();
+            }
+            const h = isi.match(new RegExp(`^(.+?)\\s+(?:(?:dengan\\s+)?harga(?:nya)?\\s+(${HARGA})|(\\d+\\s*(?:k|rb|ribu)|\\d{4,}|\\d{1,3}(?:\\.\\d{3})+))$`));
+            if (!h) return reply('Harganya berapa bos? Contoh: *tambahin wdp 3x harga 70k stok 5*');
+            const name = h[1].trim(), price = parseHarga(h[2] || h[3]);
+            if (cariProduk(db, name)) return reply(`*${name}* udah ada bos. Ketik aja *${name} jadi 25k* buat ganti harga.`);
+            db.products.push({ id: 'p_' + Date.now().toString(36), name, price, stok });
+            saveDb(db);
+            return reply(`✅ Sip, *${name}* masuk katalog\nHarga: ${rupiah(price)}\nStok: ${stok ?? 'tanpa batas'}`);
+        }
+
+        // Stok: "stok wdp1 jadi 5"
+        if ((m = c.match(/^(?:(?:ganti|ubah|update|isi)\s+)?(?:stok|stock)\s+(.+?)\s+(?:(?:jadi|ke)\s+)?(\d+)$/))) {
             const p = cariProduk(db, m[1]);
             if (!p) return reply(`Produk "${m[1]}" nggak ketemu bos.`);
-            db.products = db.products.filter((x) => x !== p);
+            p.stok = Number(m[2]);
             saveDb(db);
-            return reply(`✅ *${p.name}* udah dihapus.`);
+            return reply(`✅ Stok *${p.name}* sekarang ${p.stok}.`);
         }
 
-        if ((m = lower.match(/(?:ganti|ubah)\s+harga\s+(.+?)\s+(?:jadi|ke)\s+((?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?)/))) {
-            const p = cariProduk(db, m[1]), price = parseHarga(m[2]);
-            if (!p || !price) return reply('Nama produk harus persis seperti di *list*. Contoh: ganti harga wdp1 jadi 25k');
-            p.price = price;
-            saveDb(db);
-            return reply(`Siap, harga *${p.name}* jadi ${rupiah(price)}`);
+        // Harga: "wdp1 jadi 25k" / "ubah harga wdp1 ke 25k"
+        if ((m = c.match(new RegExp(`^(?:(?:ganti|ubah|update)\\s+)?(?:harga\\s+)?(.+?)\\s+(?:jadi|ke|sekarang)\\s+(${HARGA})$`)))) {
+            const p = cariProduk(db, m[1]);
+            if (p) {
+                p.price = parseHarga(m[2]);
+                saveDb(db);
+                return reply(`✅ Oke, *${p.name}* sekarang ${rupiah(p.price)}.`);
+            }
+            if (/^(ganti|ubah|update|harga)/.test(c)) return reply(`Produk "${m[1]}" nggak ketemu bos. Cek nama di *list*.`);
+        }
+
+        // Hapus: "hapus wdp 3x dong"
+        if ((m = c.match(/^(?:hapus(?:in)?|buang|ilangin)\s+(?:(?:produk|kata|respon|perintah)\s+)?(.+)$/))) {
+            const p = cariProduk(db, m[1]);
+            if (p) {
+                db.products = db.products.filter((x) => x !== p);
+                saveDb(db);
+                return reply(`🗑️ *${p.name}* udah aku hapus.`);
+            }
+            if (Object.hasOwn(db.customCommands, m[1])) {
+                delete db.customCommands[m[1]];
+                saveDb(db);
+                return reply(`🗑️ Respon *${m[1]}* udah dihapus.`);
+            }
+            return reply(`"${m[1]}" nggak ketemu bos.`);
         }
 
         if (/(qris baru|ganti qris|ini qris|update qris)/.test(lower)) {
@@ -156,20 +294,6 @@ async function proses(sock, msg, chat) {
             return reply('QRIS baru udah disimpan bos.');
         }
 
-        if ((m = text.match(/^(?:tambah|balas|set)\s+([\w-]+)\s*[:=]\s*([\s\S]+)/i)) ||
-            (m = text.match(/^(?:tolong\s+)?(?:kalo ada yang|kalo|jika)\s+(?:ngetik|chat|tanya|bilang)\s+(.+?)\s+(?:balesnya|balasnya|jawabnya|jawab aja|balas aja)\s+([\s\S]+)/i))) {
-            db.customCommands[m[1].toLowerCase().replace(/^!|["']/g, '')] = m[2].trim();
-            saveDb(db);
-            return reply('Siap bos, respon udah disimpan.');
-        }
-
-        if ((m = lower.match(/^(?:tolong\s+)?hapus\s+(?:(?:kata|respon|perintah)\s+)?(.+?)(?:\s+(?:dong|ya))?$/))) {
-            if (!Object.hasOwn(db.customCommands, m[1])) return reply('Respon itu nggak ada bos.');
-            delete db.customCommands[m[1]];
-            saveDb(db);
-            return reply(`Respon *${m[1]}* dihapus.`);
-        }
-
         if (/(daftar|list|cek) perintah|perintah apa aja/.test(lower)) {
             return reply('*Respon tersimpan:*\n' + (Object.keys(db.customCommands).join('\n') || '-'));
         }
@@ -177,15 +301,6 @@ async function proses(sock, msg, chat) {
         if (/^(daftar|list|cek) (order|pesanan)$/.test(kata)) {
             const aktif = db.orders.filter((o) => !['SELESAI', 'BATAL'].includes(o.status));
             return reply(aktif.map((o) => `*${o.no}* | ${o.item} | ${o.tujuan} | ${o.status}`).join('\n') || 'Nggak ada order aktif.');
-        }
-
-        if ((m = kata.match(/^(proses|selesai|batal)\s+(inv\w+)$/))) {
-            const order = db.orders.find((o) => o.no.toLowerCase() === m[2]);
-            if (!order) return reply('Nomor invoice nggak ketemu.');
-            order.status = { proses: 'DIPROSES', selesai: 'SELESAI', batal: 'BATAL' }[m[1]];
-            saveDb(db);
-            await sock.sendMessage(order.chat, { text: `📦 Order *${order.no}* (${order.item}): *${order.status}*` });
-            return reply('Status diupdate.');
         }
 
         if (isGroup && /^(kick|tendang|keluarin|usir)\b/.test(kata)) {
@@ -209,57 +324,87 @@ async function proses(sock, msg, chat) {
     }
 
     // ================= LAYANAN PEMBELI =================
-    // beli <produk> | <ID (server)> | <nickname>
-    if (/^beli\s/.test(lower)) {
-        const [nama, id, nick] = text.slice(5).split('|').map((x) => x.trim());
-        const p = nama && cariProduk(db, nama);
-        if (!p || !id || !nick) return reply('Formatnya:\n*beli nama produk | ID (server) | nickname*\n\nNama produk sesuai *list* ya kak.');
+    const daftar = () => db.products.filter(tersedia).map((p, i) =>
+        `${i + 1}. *${p.name}* - ${rupiah(p.price)}${p.stok !== undefined ? ` (stok ${p.stok})` : ''}`).join('\n') || 'Produk lagi kosong.';
+
+    const buatOrder = async (p, tujuan) => {
+        menunggu.delete(kunci);
+        // Satu pembeli cuma boleh punya satu order belum dibayar
+        db.orders.filter((o) => milik(o) && o.status === 'MENUNGGU BAYAR').forEach((o) => batalkan(db, o));
+        if (!tersedia(p)) {
+            saveDb(db);
+            return reply(`Yah, *${p.name}* udah habis kak 🙏`);
+        }
+        if (p.stok !== undefined) p.stok -= 1;
         const order = {
-            no: 'INV' + Date.now().toString(36).toUpperCase(), chat, buyer: sender,
-            item: p.name, price: p.price, tujuan: `${id} / ${nick}`,
+            no: 'INV' + Date.now().toString(36).toUpperCase(), chat, buyer: sender, ids,
+            productId: p.id, item: p.name, price: p.price, tujuan,
             status: 'MENUNGGU BAYAR', waktu: new Date().toISOString()
         };
+        const admins = isGroup ? adminGrup(sock, meta) : [];
+        order.approvers = admins.flatMap((a) => a.ids);
         db.orders.push(order);
         saveDb(db);
-        return reply(`🧾 *${order.no}*\nItem: ${p.name}\nTujuan: ${order.tujuan}\nTotal: *${rupiah(p.price)}*\n\nKetik *qris* untuk bayar, lalu kirim foto buktinya di chat ini.`);
+        const notif = { text: `🛒 *PESANAN BARU*\nInvoice: ${order.no}\nProduk: ${p.name}\nTotal: ${rupiah(p.price)}\nID (server) & nickname: ${tujuan}\nDari: ${isGroup ? 'grup ' + meta.subject : 'chat pribadi'}\nStatus: menunggu pembayaran` };
+        await kirimKe(sock, OWNERS, notif);
+        for (const a of admins) await sock.sendMessage(a.jid, notif).catch(console.error);
+        return kirimQris(`🧾 *${order.no}*\nProduk: ${p.name}\nTujuan: ${tujuan}\nTotal: *${rupiah(p.price)}*\n\nScan QRIS ini, bayar sesuai total, lalu kirim *foto bukti transfer* di sini ya (maks. 60 menit).`);
+    };
+
+    if (kata === 'batal') {
+        menunggu.delete(kunci);
+        const o = db.orders.find((x) => milik(x) && x.status === 'MENUNGGU BAYAR');
+        if (!o) return;
+        batalkan(db, o);
+        saveDb(db);
+        return reply(`Oke kak, order *${o.no}* dibatalin.`);
+    }
+
+    // "beli wdp1" atau "mau beli wdp1 | 12345 (2109) | Budi"
+    if ((m = cmd.match(/^(?:(?:aku|saya)\s+)?(?:mau\s+)?(?:beli|order|pesan)\s+([\s\S]+)$/i))) {
+        const [nama, ...data] = m[1].split('|').map((x) => x.trim());
+        const p = cariProduk(db, nama);
+        if (!p) return reply(`Mau yang mana kak?\n\n${daftar()}\n\nKetik: *beli nama produk*`);
+        if (!tersedia(p)) return reply(`Yah, *${p.name}* udah habis kak 🙏`);
+        if (data.length) return buatOrder(p, data.join(' / '));
+        menunggu.set(kunci, { id: p.id, waktu: Date.now() });
+        return reply(`Siap kak! *${p.name}* harganya *${rupiah(p.price)}*.\n\nKirim *ID (server) dan nickname* ya, contoh:\n12345678 (2109) Budi`);
+    }
+
+    const pilih = menunggu.get(kunci);
+    if (pilih && Date.now() - pilih.waktu < 600000 && /\d{5,}/.test(text)) {
+        const p = db.products.find((x) => x.id === pilih.id);
+        if (p) return buatOrder(p, text);
     }
 
     if (kata === 'status') {
-        const punya = db.orders.filter((o) => o.buyer === sender).slice(-5);
+        const punya = db.orders.filter(milik).slice(-5);
         return reply(punya.map((o) => `${o.no} | ${o.item} | *${o.status}*`).join('\n') || 'Belum ada order kak.');
     }
 
     if (Object.hasOwn(db.customCommands, kata)) return reply(db.customCommands[kata]);
 
     const produk = cariProduk(db, kata);
-    if (produk) return reply(`📦 *${produk.name}*\nHarga: *${rupiah(produk.price)}*\n\nPesan: *beli ${produk.name} | ID (server) | nickname*`);
-
-    if (/qris|barcode|mau bayar/.test(lower)) {
-        const caption = 'Scan QRIS ini ya kak, lalu kirim foto bukti transfernya 🙏';
-        const image = db.settings.useLocalQris && fs.existsSync(QRIS_FILE)
-            ? fs.readFileSync(QRIS_FILE)
-            : db.settings.qrisUrl ? { url: db.settings.qrisUrl } : null;
-        if (!image) return reply('QRIS belum tersedia kak, tunggu admin ya.');
-        await delay(1500);
-        return sock.sendMessage(chat, { image, caption }, { quoted: msg });
+    if (produk) {
+        return reply(tersedia(produk)
+            ? `📦 *${produk.name}*\nHarga: *${rupiah(produk.price)}*\n\nMau? Ketik *beli ${produk.name}*`
+            : `Yah, *${produk.name}* lagi habis kak 🙏`);
     }
 
-    const daftar = () => db.products.map((p, i) => `${i + 1}. *${p.name}* - ${rupiah(p.price)}`).join('\n') || 'Belum ada produk.';
+    if (/qris|barcode|mau bayar/.test(lower)) return kirimQris('Ini QRIS-nya kak. Kalau udah transfer, kirim foto buktinya ya 🙏');
 
     if (/pricelist|daftar harga|list harga|jual apa/.test(lower) || ['list', 'harga', 'produk'].includes(kata)) {
-        return reply(`*Daftar Harga*\n\n${daftar()}\n\nPesan: *beli nama produk | ID (server) | nickname*`);
+        return reply(`*Daftar Harga*\n\n${daftar()}\n\nKetik *beli nama produk* buat pesan.`);
     }
 
     if (/\bwdp\b/.test(lower)) {
-        const wdp = db.products.filter((p) => /wdp/i.test(p.name + p.id));
+        const wdp = db.products.filter((p) => /wdp/i.test(p.name + p.id) && tersedia(p));
         return reply(wdp.map((p) => `💎 *${p.name}* - ${rupiah(p.price)}`).join('\n') || 'WDP lagi kosong kak.');
     }
 
-    if (/\border\b|mau pesan|cara beli/.test(lower)) {
-        return reply('Cara order:\n*beli nama produk | ID (server) | nickname*\n\nLihat produk: ketik *list*');
-    }
+    if (/\border\b|mau pesan|cara beli/.test(lower)) return reply('Gampang kak, ketik *beli nama produk*. Lihat produknya di *list*.');
 
     if (['menu', 'halo', 'p', 'hai', 'min', 'kak'].includes(kata)) {
-        return reply('Halo kak! 😊\n• *list*: daftar harga\n• *beli*: buat pesanan\n• *qris*: bayar\n• *status*: cek pesanan');
+        return reply('Halo kak! 😊\n• *list*: daftar harga\n• *beli nama produk*: pesan\n• *status*: cek pesanan\n• *batal*: batalin pesanan');
     }
 }
